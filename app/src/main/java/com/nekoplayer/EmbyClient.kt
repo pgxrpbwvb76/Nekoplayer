@@ -25,9 +25,12 @@ data class EmbyMediaItem(
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val yearText: String = "",
+    val overview: String = "",
+    val isFavorite: Boolean = false,
     val unplayedCount: Int = 0,
     val resumePositionMs: Long = 0L,
     val primaryImageTag: String = "",
+    val backdropImageTag: String = "",
     val isPlayable: Boolean = false
 )
 
@@ -158,6 +161,36 @@ class EmbyClient(
         return emptyList()
     }
 
+    fun fetchResumeItems(
+        rawServerUrl: String,
+        userId: String,
+        token: String,
+        limit: Int = 12
+    ): List<EmbyMediaItem> {
+        if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank()) return emptyList()
+        val base = normalizeBaseUrl(rawServerUrl)
+        val query = "Limit=$limit&MediaTypes=Video&Fields=PrimaryImageAspectRatio,ProductionYear,EndDate,Overview"
+        val candidates = listOf(
+            "$base/emby/Users/$userId/Items/Resume?$query",
+            "$base/Users/$userId/Items/Resume?$query"
+        )
+        for (url in candidates) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("X-Emby-Token", token)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items") ?: return@use
+                    return arrToMediaItems(arr)
+                }
+            }
+        }
+        return emptyList()
+    }
+
     fun fetchItems(
         rawServerUrl: String,
         userId: String,
@@ -165,19 +198,25 @@ class EmbyClient(
         parentId: String? = null,
         includeItemTypes: String? = null,
         searchTerm: String? = null,
-        limit: Int = 50
+        filters: String? = null,
+        sortBy: String = "SortName",
+        sortOrder: String = "Ascending",
+        limit: Int = 60
     ): List<EmbyMediaItem> {
         if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank()) return emptyList()
         val base = normalizeBaseUrl(rawServerUrl)
         val parts = mutableListOf(
             "Limit=$limit",
-            "Fields=PrimaryImageAspectRatio,ProductionYear,EndDate",
-            "SortBy=SortName",
-            "SortOrder=Ascending"
+            "Fields=PrimaryImageAspectRatio,ProductionYear,EndDate,Overview",
+            "SortBy=$sortBy",
+            "SortOrder=$sortOrder"
         )
         if (!parentId.isNullOrBlank()) {
             parts.add("ParentId=${URLEncoder.encode(parentId, "UTF-8")}")
-        } else if (includeItemTypes.isNullOrBlank() && searchTerm.isNullOrBlank()) {
+            if (includeItemTypes.isNullOrBlank() && searchTerm.isNullOrBlank()) {
+                parts.add("Recursive=true")
+            }
+        } else if (includeItemTypes.isNullOrBlank() && searchTerm.isNullOrBlank() && filters.isNullOrBlank()) {
             parts.add("Recursive=true")
             parts.add("IncludeItemTypes=Movie,Series")
         }
@@ -188,6 +227,10 @@ class EmbyClient(
         if (!searchTerm.isNullOrBlank()) {
             parts.add("Recursive=true")
             parts.add("SearchTerm=${URLEncoder.encode(searchTerm.trim(), "UTF-8")}")
+        }
+        if (!filters.isNullOrBlank()) {
+            parts.add("Recursive=true")
+            parts.add("Filters=${URLEncoder.encode(filters, "UTF-8")}")
         }
 
         val query = parts.joinToString("&")
@@ -210,6 +253,80 @@ class EmbyClient(
             }
         }
         return emptyList()
+    }
+
+    fun fetchSeasons(rawServerUrl: String, userId: String, token: String, seriesId: String): List<EmbyMediaItem> {
+        if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank() || seriesId.isBlank()) return emptyList()
+        val base = normalizeBaseUrl(rawServerUrl)
+        val candidates = listOf(
+            "$base/emby/Shows/$seriesId/Seasons?UserId=$userId",
+            "$base/Shows/$seriesId/Seasons?UserId=$userId"
+        )
+        for (url in candidates) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("X-Emby-Token", token)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items") ?: return@use
+                    return arrToMediaItems(arr)
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    fun fetchEpisodes(rawServerUrl: String, userId: String, token: String, seriesId: String, seasonId: String? = null): List<EmbyMediaItem> {
+        if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank() || seriesId.isBlank()) return emptyList()
+        val base = normalizeBaseUrl(rawServerUrl)
+        val seasonPart = if (!seasonId.isNullOrBlank()) "&SeasonId=${URLEncoder.encode(seasonId, "UTF-8")}" else ""
+        val candidates = listOf(
+            "$base/emby/Shows/$seriesId/Episodes?UserId=$userId$seasonPart&Fields=Overview",
+            "$base/Shows/$seriesId/Episodes?UserId=$userId$seasonPart&Fields=Overview"
+        )
+        for (url in candidates) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("X-Emby-Token", token)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items") ?: return@use
+                    return arrToMediaItems(arr)
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    fun fetchItemDetail(rawServerUrl: String, userId: String, token: String, itemId: String): EmbyMediaItem? {
+        if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank() || itemId.isBlank()) return null
+        val base = normalizeBaseUrl(rawServerUrl)
+        val candidates = listOf(
+            "$base/emby/Users/$userId/Items/$itemId",
+            "$base/Users/$userId/Items/$itemId"
+        )
+        for (url in candidates) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("X-Emby-Token", token)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val obj = JSONObject(resp.body?.string().orEmpty())
+                    val arr = JSONArray().put(obj)
+                    return arrToMediaItems(arr).firstOrNull()
+                }
+            }
+        }
+        return null
     }
 
     private fun arrToMediaItems(arr: JSONArray): List<EmbyMediaItem> {
@@ -242,13 +359,17 @@ class EmbyClient(
                 else -> ""
             }
 
+            val overview = obj.optString("Overview", "")
             val userData = obj.optJSONObject("UserData")
+            val isFav = userData?.optBoolean("IsFavorite", false) ?: false
             val unplayed = userData?.optInt("UnplayedItemCount", 0) ?: 0
             val resumeTicks = userData?.optLong("PlaybackPositionTicks", 0L) ?: 0L
             val resumeMs = if (resumeTicks > 0L) resumeTicks / 10_000L else 0L
 
             val tags = obj.optJSONObject("ImageTags")
             val primaryTag = tags?.optString("Primary", "").orEmpty()
+            val backdropTags = obj.optJSONArray("BackdropImageTags")
+            val backdropTag = backdropTags?.optString(0, "").orEmpty()
             val playable = type.equals("Movie", ignoreCase = true) ||
                 type.equals("Episode", ignoreCase = true) ||
                 type.equals("Video", ignoreCase = true)
@@ -262,9 +383,12 @@ class EmbyClient(
                     seasonNumber = seasonNum,
                     episodeNumber = episodeNum,
                     yearText = yearText,
+                    overview = overview,
+                    isFavorite = isFav,
                     unplayedCount = unplayed,
                     resumePositionMs = resumeMs,
                     primaryImageTag = primaryTag,
+                    backdropImageTag = backdropTag,
                     isPlayable = playable
                 )
             )
@@ -284,6 +408,20 @@ class EmbyClient(
         if (imageTag.isNotBlank()) params.add("tag=${URLEncoder.encode(imageTag, "UTF-8")}")
         if (token.isNotBlank()) params.add("api_key=${URLEncoder.encode(token, "UTF-8")}")
         return "$base/emby/Items/$itemId/Images/Primary?${params.joinToString("&")}"
+    }
+
+    fun buildBackdropImageUrl(
+        rawServerUrl: String,
+        itemId: String,
+        token: String = "",
+        imageTag: String = "",
+        maxWidth: Int = 800
+    ): String {
+        val base = normalizeBaseUrl(rawServerUrl)
+        val params = mutableListOf("maxWidth=$maxWidth", "quality=85")
+        if (imageTag.isNotBlank()) params.add("tag=${URLEncoder.encode(imageTag, "UTF-8")}")
+        if (token.isNotBlank()) params.add("api_key=${URLEncoder.encode(token, "UTF-8")}")
+        return "$base/emby/Items/$itemId/Images/Backdrop/0?${params.joinToString("&")}"
     }
 
     fun fetchResumePositionMs(

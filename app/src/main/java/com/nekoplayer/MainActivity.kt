@@ -2,9 +2,10 @@ package com.nekoplayer
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
-import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Typeface
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,6 +17,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -39,11 +41,13 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
-private data class BrowseStackEntry(
-    val title: String,
-    val parentId: String?,
-    val isViewsRoot: Boolean
-)
+private sealed class BrowseRoute {
+    object Home : BrowseRoute()
+    data class CategoryGrid(val title: String, val parentId: String?, val includeTypes: String?) : BrowseRoute()
+    object Favorites : BrowseRoute()
+    object Search : BrowseRoute()
+    data class Detail(val item: EmbyMediaItem) : BrowseRoute()
+}
 
 class MainActivity : AppCompatActivity() {
 
@@ -129,7 +133,8 @@ class MainActivity : AppCompatActivity() {
     private var lastProgressReportElapsedMs = 0L
 
     private var browsedServer: SavedServer? = null
-    private val browseStack = ArrayDeque<BrowseStackEntry>()
+    private val routeStack = ArrayDeque<BrowseRoute>()
+    private var lastSearchQuery: String = ""
 
     private val hideControlsRunnable = Runnable {
         if (!isLocked && inPlayerMode) setControlsVisible(false)
@@ -213,7 +218,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupListeners() {
         navServers.setOnClickListener {
             if (browsedServer != null && currentTabIndex == 0) {
-                stepBackBrowse()
+                stepBackRoute()
             } else {
                 switchTab(0)
             }
@@ -350,8 +355,7 @@ class MainActivity : AppCompatActivity() {
 
         if (index == 0) {
             if (browsedServer != null) {
-                tvPageTitle.text = browseStack.lastOrNull()?.title ?: browsedServer!!.name
-                renderBrowseCurrentLevel()
+                renderCurrentBrowseRoute()
             } else {
                 tvPageTitle.text = "服务器"
                 renderServerCards()
@@ -478,11 +482,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showServerLongPressMenu(server: SavedServer) {
-        val options = arrayOf(
-            "删除",
-            "编辑",
-            "图标添加"
-        )
+        val options = arrayOf("删除", "编辑", "图标添加")
         AlertDialog.Builder(this)
             .setTitle(server.name)
             .setItems(options) { _, which ->
@@ -512,9 +512,7 @@ class MainActivity : AppCompatActivity() {
             hint = "Emby 用户名（填写后重新认证）"
             setText(server.username)
         }
-        val etPass = EditText(this).apply {
-            hint = "Emby 密码（可留空）"
-        }
+        val etPass = EditText(this).apply { hint = "Emby 密码（可留空）" }
 
         layout.addView(etName)
         layout.addView(etUrl)
@@ -600,9 +598,7 @@ class MainActivity : AppCompatActivity() {
                 val labels = entries.map { "${it.name} (${it.url})" }.toTypedArray()
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("选择图标")
-                    .setItems(labels) { _, idx ->
-                        etIconUrl.setText(entries[idx].url)
-                    }
+                    .setItems(labels) { _, idx -> etIconUrl.setText(entries[idx].url) }
                     .show()
             }
         }
@@ -633,7 +629,7 @@ class MainActivity : AppCompatActivity() {
                 serverStore.deleteServer(server.id)
                 if (browsedServer?.id == server.id) {
                     browsedServer = null
-                    browseStack.clear()
+                    routeStack.clear()
                     tvPageTitle.text = "服务器"
                     btnAddServer.visibility = if (currentTabIndex == 0 && !inPlayerMode) View.VISIBLE else View.GONE
                 }
@@ -655,155 +651,666 @@ class MainActivity : AppCompatActivity() {
         }
         serverStore.setActiveServerId(server.id)
         browsedServer = server
-        browseStack.clear()
-        browseStack.addLast(BrowseStackEntry(title = server.name, parentId = null, isViewsRoot = true))
+        routeStack.clear()
+        routeStack.addLast(BrowseRoute.Home)
         btnAddServer.visibility = View.GONE
-        tvPageTitle.text = server.name
-        renderBrowseCurrentLevel()
+        renderCurrentBrowseRoute()
     }
 
-    private fun stepBackBrowse() {
-        if (browseStack.size > 1) {
-            browseStack.removeLast()
-            tvPageTitle.text = browseStack.lastOrNull()?.title ?: browsedServer?.name ?: "服务器"
-            renderBrowseCurrentLevel()
+    private fun pushRoute(route: BrowseRoute) {
+        routeStack.addLast(route)
+        renderCurrentBrowseRoute()
+    }
+
+    private fun stepBackRoute() {
+        if (routeStack.size > 1) {
+            routeStack.removeLast()
+            renderCurrentBrowseRoute()
         } else {
             browsedServer = null
-            browseStack.clear()
+            routeStack.clear()
             tvPageTitle.text = "服务器"
             btnAddServer.visibility = if (currentTabIndex == 0 && !inPlayerMode) View.VISIBLE else View.GONE
             renderServerCards()
         }
     }
 
-    private fun renderBrowseCurrentLevel() {
+    private fun renderCurrentBrowseRoute() {
         val server = browsedServer ?: return
-        val entry = browseStack.lastOrNull() ?: return
+        val top = routeStack.lastOrNull() ?: BrowseRoute.Home
+        when (top) {
+            is BrowseRoute.Home -> {
+                tvPageTitle.text = server.name
+                renderLibraryHome(server)
+            }
+            is BrowseRoute.CategoryGrid -> {
+                tvPageTitle.text = top.title
+                renderCategoryGridPage(server, top)
+            }
+            is BrowseRoute.Favorites -> {
+                tvPageTitle.text = "收藏"
+                renderFavoritesPage(server)
+            }
+            is BrowseRoute.Search -> {
+                tvPageTitle.text = "搜索"
+                renderSearchPage(server)
+            }
+            is BrowseRoute.Detail -> {
+                tvPageTitle.text = top.item.name
+                renderItemDetailPage(server, top.item)
+            }
+        }
+    }
+
+    private fun buildTopNavBar(server: SavedServer, showBackToServers: Boolean = true): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 6, 0, 12)
+
+            if (showBackToServers) {
+                addView(Button(this@MainActivity).apply {
+                    text = if (routeStack.size > 1) "← 返回" else "← 服务器"
+                    setBackgroundColor(Color.parseColor("#27272A"))
+                    setTextColor(Color.WHITE)
+                    textSize = 12f
+                    setOnClickListener { stepBackRoute() }
+                })
+            }
+
+            val quickSpacer = View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            }
+            addView(quickSpacer)
+
+            addView(Button(this@MainActivity).apply {
+                text = "收藏"
+                setBackgroundColor(Color.parseColor("#18181B"))
+                setTextColor(Color.E4E4E7.toInt())
+                textSize = 12f
+                setOnClickListener { pushRoute(BrowseRoute.Favorites) }
+            })
+            addView(Button(this@MainActivity).apply {
+                text = "搜索"
+                setBackgroundColor(Color.parseColor("#18181B"))
+                setTextColor(Color.E4E4E7.toInt())
+                textSize = 12f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = 8 }
+                setOnClickListener { pushRoute(BrowseRoute.Search) }
+            })
+        }
+    }
+
+    private fun renderLibraryHome(server: SavedServer) {
         serverCardContainer.removeAllViews()
-
-        val backBtn = Button(this).apply {
-            text = if (browseStack.size > 1) "← 返回上一级" else "← 返回服务器列表"
-            setBackgroundColor(Color.parseColor("#27272A"))
-            setTextColor(Color.WHITE)
-            setOnClickListener { stepBackBrowse() }
-        }
-        serverCardContainer.addView(backBtn)
-
-        val loadingTv = TextView(this).apply {
-            text = "正在加载媒体内容..."
+        serverCardContainer.addView(buildTopNavBar(server))
+        serverCardContainer.addView(TextView(this).apply {
+            text = "正在加载媒体库与继续观看..."
             setTextColor(Color.parseColor("#A1A1AA"))
-            setPadding(12, 24, 12, 24)
-        }
-        serverCardContainer.addView(loadingTv)
+            setPadding(8, 20, 8, 20)
+        })
 
         Thread {
-            val items = if (entry.isViewsRoot) {
-                embyClient.fetchViews(server.serverUrl, server.userId, server.accessToken)
-            } else {
-                embyClient.fetchItems(server.serverUrl, server.userId, server.accessToken, parentId = entry.parentId)
-            }
-            runOnUiThread {
-                serverCardContainer.removeAllViews()
-                serverCardContainer.addView(backBtn)
+            val resumeItems = embyClient.fetchResumeItems(server.serverUrl, server.userId, server.accessToken, limit = 10)
+            val views = embyClient.fetchViews(server.serverUrl, server.userId, server.accessToken)
+            val seriesList = embyClient.fetchItems(server.serverUrl, server.userId, server.accessToken, includeItemTypes = "Series", limit = 12)
+            val movieList = embyClient.fetchItems(server.serverUrl, server.userId, server.accessToken, includeItemTypes = "Movie", limit = 12)
 
-                if (items.isEmpty()) {
-                    serverCardContainer.addView(
-                        TextView(this).apply {
-                            text = "该目录下暂无媒体条目"
-                            setTextColor(Color.parseColor("#A1A1AA"))
-                            setPadding(12, 24, 12, 24)
+            runOnUiThread {
+                if (browsedServer?.id != server.id || routeStack.lastOrNull() !is BrowseRoute.Home) return@runOnUiThread
+                serverCardContainer.removeAllViews()
+                serverCardContainer.addView(buildTopNavBar(server))
+
+                if (resumeItems.isNotEmpty()) {
+                    addSectionHeader("继续观看", onMore = null)
+                    val hScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+                    for (item in resumeItems) {
+                        val card = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setBackgroundColor(Color.parseColor("#18181B"))
+                            setPadding(12, 12, 12, 12)
+                            layoutParams = LinearLayout.LayoutParams(340, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                marginEnd = 16
+                            }
                         }
-                    )
-                    return@runOnUiThread
+                        val imgUrl = embyClient.buildBackdropImageUrl(server.serverUrl, item.id, server.accessToken, item.backdropImageTag, 600)
+                            .let { if (item.backdropImageTag.isBlank()) embyClient.buildPrimaryImageUrl(server.serverUrl, item.id, server.accessToken, item.primaryImageTag, 480) else it }
+                        val iv = ImageView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 180)
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            setBackgroundColor(Color.parseColor("#27272A"))
+                        }
+                        loadImageIntoView(iv, imgUrl)
+                        val title = if (item.seriesName.isNotBlank() && item.type.equals("Episode", true)) {
+                            "${item.seriesName} · ${item.name}"
+                        } else item.name
+                        card.addView(iv)
+                        card.addView(TextView(this).apply {
+                            text = title
+                            setTextColor(Color.WHITE)
+                            textSize = 13f
+                            maxLines = 1
+                            setPadding(0, 8, 0, 0)
+                        })
+                        card.setOnClickListener {
+                            val streamUrl = buildStreamUrlForItem(server, item.id) ?: return@setOnClickListener
+                            launchMedia(streamUrl, title, item.id, imgUrl, server)
+                        }
+                        row.addView(card)
+                    }
+                    hScroll.addView(row)
+                    serverCardContainer.addView(hScroll)
                 }
 
-                for (item in items) {
-                    val row = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setBackgroundColor(Color.parseColor("#18181B"))
-                        setPadding(20, 18, 20, 18)
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { setMargins(0, 14, 0, 0) }
-                    }
-
-                    val thumb = ImageView(this).apply {
-                        layoutParams = LinearLayout.LayoutParams(96, 132)
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        setBackgroundColor(Color.parseColor("#27272A"))
-                    }
-                    val thumbUrl = embyClient.buildPrimaryImageUrl(
-                        rawServerUrl = server.serverUrl,
-                        itemId = item.id,
-                        token = server.accessToken,
-                        imageTag = item.primaryImageTag,
-                        maxWidth = 240
-                    )
-                    loadImageIntoView(thumb, thumbUrl)
-
-                    val infoCol = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            marginStart = 20
+                if (views.isNotEmpty()) {
+                    addSectionHeader("媒体库", onMore = null)
+                    val vScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+                    val vRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    for (v in views) {
+                        val libCard = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            gravity = Gravity.CENTER_HORIZONTAL
+                            setBackgroundColor(Color.parseColor("#18181B"))
+                            setPadding(12, 12, 12, 12)
+                            layoutParams = LinearLayout.LayoutParams(300, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                marginEnd = 16
+                            }
                         }
-                    }
-
-                    val epPrefix = if (item.seasonNumber != null && item.episodeNumber != null && item.type.equals("Episode", true)) {
-                        "S${item.seasonNumber}E${item.episodeNumber} · "
-                    } else ""
-                    val displayTitle = if (item.seriesName.isNotBlank() && item.type.equals("Episode", true)) {
-                        "${item.seriesName} · $epPrefix${item.name}"
-                    } else {
-                        "$epPrefix${item.name}"
-                    }
-
-                    infoCol.addView(TextView(this).apply {
-                        text = displayTitle
-                        setTextColor(Color.WHITE)
-                        textSize = 15f
-                        setTypeface(typeface, android.graphics.Typeface.BOLD)
-                    })
-                    infoCol.addView(TextView(this).apply {
-                        val extra = if (item.yearText.isNotBlank()) " · ${item.yearText}" else ""
-                        text = if (item.isPlayable) "点击播放 · ${item.type}$extra" else "展开 · ${item.type}$extra"
-                        setTextColor(Color.parseColor("#A1A1AA"))
-                        textSize = 12f
-                    })
-
-                    row.addView(thumb)
-                    row.addView(infoCol)
-
-                    row.setOnClickListener {
-                        if (item.isPlayable) {
-                            val streamUrl = buildStreamUrlForItem(server, item.id) ?: return@setOnClickListener
-                            launchMedia(
-                                url = streamUrl,
-                                title = displayTitle,
-                                itemId = item.id,
-                                posterUrl = thumbUrl,
-                                server = server
-                            )
-                        } else {
-                            browseStack.addLast(
-                                BrowseStackEntry(title = item.name, parentId = item.id, isViewsRoot = false)
-                            )
-                            tvPageTitle.text = item.name
-                            renderBrowseCurrentLevel()
+                        val vImg = ImageView(this).apply {
+                            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 140)
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            setBackgroundColor(Color.parseColor("#27272A"))
                         }
+                        val vUrl = embyClient.buildPrimaryImageUrl(server.serverUrl, v.id, server.accessToken, v.primaryImageTag, 400)
+                        loadImageIntoView(vImg, vUrl)
+                        libCard.addView(vImg)
+                        libCard.addView(TextView(this).apply {
+                            text = v.name
+                            setTextColor(Color.WHITE)
+                            textSize = 13f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setPadding(0, 8, 0, 0)
+                        })
+                        libCard.setOnClickListener {
+                            pushRoute(BrowseRoute.CategoryGrid(title = v.name, parentId = v.id, includeTypes = null))
+                        }
+                        vRow.addView(libCard)
                     }
+                    vScroll.addView(vRow)
+                    serverCardContainer.addView(vScroll)
+                }
 
-                    serverCardContainer.addView(row)
+                if (seriesList.isNotEmpty()) {
+                    addSectionHeader("电视剧 >") {
+                        pushRoute(BrowseRoute.CategoryGrid(title = "电视剧", parentId = null, includeTypes = "Series"))
+                    }
+                    serverCardContainer.addView(buildPosterShelf(server, seriesList))
+                }
+
+                if (movieList.isNotEmpty()) {
+                    addSectionHeader("电影 >") {
+                        pushRoute(BrowseRoute.CategoryGrid(title = "电影", parentId = null, includeTypes = "Movie"))
+                    }
+                    serverCardContainer.addView(buildPosterShelf(server, movieList))
                 }
             }
         }.start()
     }
 
+    private fun addSectionHeader(title: String, onMore: (() -> Unit)?) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(4, 22, 4, 10)
+        }
+        val tv = TextView(this).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        row.addView(tv)
+        if (onMore != null) {
+            row.setOnClickListener { onMore() }
+        }
+        serverCardContainer.addView(row)
+    }
+
+    private fun buildPosterShelf(server: SavedServer, items: List<EmbyMediaItem>): HorizontalScrollView {
+        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+        for (item in items) {
+            val posterUrl = embyClient.buildPrimaryImageUrl(server.serverUrl, item.id, server.accessToken, item.primaryImageTag, 320)
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(220, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = 14
+                }
+            }
+
+            val box = FrameLayout(this).apply {
+                layoutParams = LinearLayout.LayoutParams(220, 310)
+                setBackgroundColor(Color.parseColor("#18181B"))
+            }
+            val iv = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            loadImageIntoView(iv, posterUrl)
+            box.addView(iv)
+
+            if (item.unplayedCount > 0) {
+                box.addView(TextView(this).apply {
+                    text = item.unplayedCount.toString()
+                    setTextColor(Color.WHITE)
+                    textSize = 11f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setBackgroundColor(Color.parseColor("#CC312E81"))
+                    setPadding(10, 4, 10, 4)
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP or Gravity.END
+                    ).apply { setMargins(0, 8, 8, 0) }
+                })
+            }
+
+            col.addView(box)
+            col.addView(TextView(this).apply {
+                text = item.name
+                setTextColor(Color.WHITE)
+                textSize = 13f
+                maxLines = 1
+                setPadding(2, 6, 2, 0)
+            })
+            if (item.yearText.isNotBlank()) {
+                col.addView(TextView(this).apply {
+                    text = item.yearText
+                    setTextColor(Color.parseColor("#A1A1AA"))
+                    textSize = 11f
+                    setPadding(2, 2, 2, 0)
+                })
+            }
+
+            col.setOnClickListener {
+                if (item.isPlayable) {
+                    val url = buildStreamUrlForItem(server, item.id) ?: return@setOnClickListener
+                    launchMedia(url, item.name, item.id, posterUrl, server)
+                } else {
+                    pushRoute(BrowseRoute.Detail(item))
+                }
+            }
+            row.addView(col)
+        }
+        scroll.addView(row)
+        return scroll
+    }
+
+    private fun renderCategoryGridPage(server: SavedServer, route: BrowseRoute.CategoryGrid) {
+        serverCardContainer.removeAllViews()
+        serverCardContainer.addView(buildTopNavBar(server))
+        serverCardContainer.addView(TextView(this).apply {
+            text = "正在加载「${route.title}」..."
+            setTextColor(Color.parseColor("#A1A1AA"))
+            setPadding(8, 20, 8, 20)
+        })
+
+        Thread {
+            val items = embyClient.fetchItems(
+                rawServerUrl = server.serverUrl,
+                userId = server.userId,
+                token = server.accessToken,
+                parentId = route.parentId,
+                includeItemTypes = route.includeTypes,
+                sortBy = "DateCreated",
+                sortOrder = "Descending",
+                limit = 60
+            )
+            runOnUiThread {
+                if (browsedServer?.id != server.id || routeStack.lastOrNull() != route) return@runOnUiThread
+                serverCardContainer.removeAllViews()
+                serverCardContainer.addView(buildTopNavBar(server))
+                serverCardContainer.addView(TextView(this).apply {
+                    text = "最新 · ${items.size} 项目"
+                    setTextColor(Color.parseColor("#A1A1AA"))
+                    textSize = 12f
+                    setPadding(4, 4, 4, 12)
+                })
+                serverCardContainer.addView(buildThreeColumnGrid(server, items))
+            }
+        }.start()
+    }
+
+    private fun renderFavoritesPage(server: SavedServer) {
+        serverCardContainer.removeAllViews()
+        serverCardContainer.addView(buildTopNavBar(server))
+        serverCardContainer.addView(TextView(this).apply {
+            text = "正在加载收藏..."
+            setTextColor(Color.parseColor("#A1A1AA"))
+            setPadding(8, 20, 8, 20)
+        })
+
+        Thread {
+            val items = embyClient.fetchItems(
+                rawServerUrl = server.serverUrl,
+                userId = server.userId,
+                token = server.accessToken,
+                filters = "IsFavorite",
+                limit = 60
+            )
+            runOnUiThread {
+                if (browsedServer?.id != server.id || routeStack.lastOrNull() !is BrowseRoute.Favorites) return@runOnUiThread
+                serverCardContainer.removeAllViews()
+                serverCardContainer.addView(buildTopNavBar(server))
+                if (items.isEmpty()) {
+                    serverCardContainer.addView(TextView(this).apply {
+                        text = "暂无收藏内容"
+                        setTextColor(Color.parseColor("#A1A1AA"))
+                        setPadding(8, 28, 8, 28)
+                    })
+                } else {
+                    serverCardContainer.addView(buildThreeColumnGrid(server, items))
+                }
+            }
+        }.start()
+    }
+
+    private fun renderSearchPage(server: SavedServer) {
+        serverCardContainer.removeAllViews()
+        serverCardContainer.addView(buildTopNavBar(server))
+
+        val searchBoxRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 4, 0, 12)
+        }
+        val etQuery = EditText(this).apply {
+            hint = "输入搜索内容"
+            setText(lastSearchQuery)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#71717A"))
+            setBackgroundColor(Color.parseColor("#18181B"))
+            setPadding(24, 18, 24, 18)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val resultContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val runSearch: (String) -> Unit = { q ->
+            val clean = q.trim()
+            lastSearchQuery = clean
+            resultContainer.removeAllViews()
+            if (clean.isEmpty()) {
+                resultContainer.addView(TextView(this).apply {
+                    text = "输入片名或剧集名开始搜索"
+                    setTextColor(Color.parseColor("#A1A1AA"))
+                    setPadding(8, 16, 8, 16)
+                })
+            } else {
+                resultContainer.addView(TextView(this).apply {
+                    text = "正在搜索「$clean」..."
+                    setTextColor(Color.parseColor("#A1A1AA"))
+                    setPadding(8, 16, 8, 16)
+                })
+                Thread {
+                    val found = embyClient.fetchItems(
+                        rawServerUrl = server.serverUrl,
+                        userId = server.userId,
+                        token = server.accessToken,
+                        searchTerm = clean,
+                        limit = 45
+                    )
+                    runOnUiThread {
+                        if (browsedServer?.id != server.id || routeStack.lastOrNull() !is BrowseRoute.Search) return@runOnUiThread
+                        resultContainer.removeAllViews()
+                        if (found.isEmpty()) {
+                            resultContainer.addView(TextView(this).apply {
+                                text = "未找到相关内容"
+                                setTextColor(Color.parseColor("#A1A1AA"))
+                                setPadding(8, 16, 8, 16)
+                            })
+                        } else {
+                            resultContainer.addView(buildThreeColumnGrid(server, found))
+                        }
+                    }
+                }.start()
+            }
+        }
+
+        val btnGo = Button(this).apply {
+            text = "搜索"
+            setBackgroundColor(Color.parseColor("#312E81"))
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = 12 }
+            setOnClickListener { runSearch(etQuery.text.toString()) }
+        }
+
+        searchBoxRow.addView(etQuery)
+        searchBoxRow.addView(btnGo)
+        serverCardContainer.addView(searchBoxRow)
+        serverCardContainer.addView(resultContainer)
+
+        if (lastSearchQuery.isNotBlank()) {
+            runSearch(lastSearchQuery)
+        }
+    }
+
+    private fun renderItemDetailPage(server: SavedServer, item: EmbyMediaItem) {
+        serverCardContainer.removeAllViews()
+        serverCardContainer.addView(buildTopNavBar(server))
+        serverCardContainer.addView(TextView(this).apply {
+            text = "正在加载详情..."
+            setTextColor(Color.parseColor("#A1A1AA"))
+            setPadding(8, 20, 8, 20)
+        })
+
+        Thread {
+            val detail = embyClient.fetchItemDetail(server.serverUrl, server.userId, server.accessToken, item.id) ?: item
+            val seasons = if (detail.type.equals("Series", true)) {
+                embyClient.fetchSeasons(server.serverUrl, server.userId, server.accessToken, detail.id)
+            } else emptyList()
+            val episodes = if (detail.type.equals("Series", true)) {
+                embyClient.fetchEpisodes(server.serverUrl, server.userId, server.accessToken, detail.id)
+            } else emptyList()
+
+            runOnUiThread {
+                if (browsedServer?.id != server.id || routeStack.lastOrNull() != BrowseRoute.Detail(item)) return@runOnUiThread
+                serverCardContainer.removeAllViews()
+                serverCardContainer.addView(buildTopNavBar(server))
+
+                val heroUrl = if (detail.backdropImageTag.isNotBlank()) {
+                    embyClient.buildBackdropImageUrl(server.serverUrl, detail.id, server.accessToken, detail.backdropImageTag, 800)
+                } else {
+                    embyClient.buildPrimaryImageUrl(server.serverUrl, detail.id, server.accessToken, detail.primaryImageTag, 600)
+                }
+                val ivHero = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 380)
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundColor(Color.parseColor("#18181B"))
+                }
+                loadImageIntoView(ivHero, heroUrl)
+                serverCardContainer.addView(ivHero)
+
+                serverCardContainer.addView(TextView(this).apply {
+                    text = detail.name
+                    setTextColor(Color.WHITE)
+                    textSize = 20f
+                    setTypeface(typeface, Typeface.BOLD)
+                    setPadding(4, 16, 4, 6)
+                })
+
+                val firstEp = episodes.firstOrNull()
+                val playTarget = if (detail.isPlayable) detail else firstEp
+                if (playTarget != null) {
+                    serverCardContainer.addView(Button(this).apply {
+                        text = if (detail.type.equals("Series", true) && firstEp != null) {
+                            "▶ 播放 ${firstEp.name}"
+                        } else {
+                            "▶ 播放"
+                        }
+                        setBackgroundColor(Color.parseColor("#4F46E5"))
+                        setTextColor(Color.WHITE)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { topMargin = 8 }
+                        setOnClickListener {
+                            val stream = buildStreamUrlForItem(server, playTarget.id) ?: return@setOnClickListener
+                            launchMedia(stream, "${detail.name} · ${playTarget.name}", playTarget.id, heroUrl, server)
+                        }
+                    })
+                }
+
+                if (detail.overview.isNotBlank()) {
+                    serverCardContainer.addView(TextView(this).apply {
+                        text = detail.overview
+                        setTextColor(Color.parseColor("#D4D4D8"))
+                        textSize = 13f
+                        maxLines = 5
+                        setPadding(4, 14, 4, 10)
+                    })
+                }
+
+                if (seasons.isNotEmpty()) {
+                    addSectionHeader("季", onMore = null)
+                    serverCardContainer.addView(buildPosterShelf(server, seasons))
+                }
+
+                if (episodes.isNotEmpty()) {
+                    addSectionHeader("剧集", onMore = null)
+                    for (ep in episodes) {
+                        val epRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setBackgroundColor(Color.parseColor("#18181B"))
+                            setPadding(18, 14, 18, 14)
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { topMargin = 10 }
+                        }
+                        val epTitle = if (ep.seasonNumber != null && ep.episodeNumber != null) {
+                            "S${ep.seasonNumber}E${ep.episodeNumber} · ${ep.name}"
+                        } else ep.name
+                        epRow.addView(TextView(this).apply {
+                            text = epTitle
+                            setTextColor(Color.WHITE)
+                            textSize = 14f
+                            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                        })
+                        epRow.setOnClickListener {
+                            val url = buildStreamUrlForItem(server, ep.id) ?: return@setOnClickListener
+                            val poster = embyClient.buildPrimaryImageUrl(server.serverUrl, ep.id, server.accessToken, ep.primaryImageTag, 320)
+                            launchMedia(url, epTitle, ep.id, poster, server)
+                        }
+                        serverCardContainer.addView(epRow)
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun buildThreeColumnGrid(server: SavedServer, items: List<EmbyMediaItem>): LinearLayout {
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val metrics = resources.displayMetrics
+        val cellWidth = ((metrics.widthPixels - dpToPx(24) - dpToPx(24)) / 3).coerceAtLeast(180)
+        val posterHeight = (cellWidth * 1.4f).toInt()
+
+        var idx = 0
+        while (idx < items.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dpToPx(14) }
+            }
+            for (colIdx in 0 until 3) {
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (colIdx < 2) marginEnd = dpToPx(10)
+                    }
+                }
+                if (idx < items.size) {
+                    val item = items[idx]
+                    val posterUrl = embyClient.buildPrimaryImageUrl(server.serverUrl, item.id, server.accessToken, item.primaryImageTag, 320)
+                    val box = FrameLayout(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, posterHeight)
+                        setBackgroundColor(Color.parseColor("#18181B"))
+                    }
+                    val iv = ImageView(this).apply {
+                        layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                    }
+                    loadImageIntoView(iv, posterUrl)
+                    box.addView(iv)
+
+                    if (item.unplayedCount > 0) {
+                        box.addView(TextView(this).apply {
+                            text = item.unplayedCount.toString()
+                            setTextColor(Color.WHITE)
+                            textSize = 11f
+                            setTypeface(typeface, Typeface.BOLD)
+                            setBackgroundColor(Color.parseColor("#CC312E81"))
+                            setPadding(8, 3, 8, 3)
+                            layoutParams = FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.WRAP_CONTENT,
+                                FrameLayout.LayoutParams.WRAP_CONTENT,
+                                Gravity.TOP or Gravity.END
+                            ).apply { setMargins(0, 6, 6, 0) }
+                        })
+                    }
+
+                    cell.addView(box)
+                    cell.addView(TextView(this).apply {
+                        text = item.name
+                        setTextColor(Color.WHITE)
+                        textSize = 12f
+                        maxLines = 2
+                        setPadding(2, 6, 2, 0)
+                    })
+                    if (item.yearText.isNotBlank()) {
+                        cell.addView(TextView(this).apply {
+                            text = item.yearText
+                            setTextColor(Color.parseColor("#A1A1AA"))
+                            textSize = 11f
+                            setPadding(2, 2, 2, 0)
+                        })
+                    }
+                    cell.setOnClickListener {
+                        if (item.isPlayable) {
+                            val streamUrl = buildStreamUrlForItem(server, item.id) ?: return@setOnClickListener
+                            launchMedia(streamUrl, item.name, item.id, posterUrl, server)
+                        } else {
+                            pushRoute(BrowseRoute.Detail(item))
+                        }
+                    }
+                }
+                row.addView(cell)
+                idx++
+            }
+            grid.addView(row)
+        }
+        return grid
+    }
+
+    private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).toInt()
+
     private fun buildStreamUrlForItem(server: SavedServer, itemId: String): String? {
         if (server.serverUrl.isBlank() || itemId.isBlank()) return null
         val base = embyClient.normalizeBaseUrl(server.serverUrl)
-        val tokenQuery = if (server.accessToken.isNotBlank()) "&api_key=${android.net.Uri.encode(server.accessToken)}" else ""
+        val tokenQuery = if (server.accessToken.isNotBlank()) "&api_key=${Uri.encode(server.accessToken)}" else ""
         return "$base/emby/Videos/$itemId/stream?Static=true$tokenQuery"
     }
 
@@ -811,71 +1318,81 @@ class MainActivity : AppCompatActivity() {
         serverCardContainer.removeAllViews()
         val servers = serverStore.getServers()
         if (servers.isEmpty()) {
-            val emptyTv = TextView(this).apply {
+            serverCardContainer.addView(TextView(this).apply {
                 text = "还没有添加服务器，点右下角 + 添加一个吧"
                 setTextColor(Color.parseColor("#A1A1AA"))
                 setPadding(16, 32, 16, 32)
-            }
-            serverCardContainer.addView(emptyTv)
+            })
             return
         }
 
-        for (server in servers) {
-            val card = LinearLayout(this).apply {
+        var i = 0
+        while (i < servers.size) {
+            val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setBackgroundColor(Color.parseColor("#18181B"))
-                setPadding(24, 24, 24, 24)
-                val lp = LinearLayout.LayoutParams(
+                layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { setMargins(0, 0, 0, 18) }
-                layoutParams = lp
+                ).apply { bottomMargin = dpToPx(12) }
             }
-
-            val iconView = ImageView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(96, 96)
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                setBackgroundColor(Color.parseColor("#27272A"))
-            }
-            bindServerIcon(iconView, server)
-
-            val textCol = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginStart = 24
+            for (c in 0 until 2) {
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (c == 0) marginEnd = dpToPx(6) else marginStart = dpToPx(6)
+                    }
                 }
+                if (i < servers.size) {
+                    val server = servers[i]
+                    cell.setBackgroundColor(Color.parseColor("#18181B"))
+                    cell.setPadding(dpToPx(14), dpToPx(16), dpToPx(14), dpToPx(16))
+
+                    val iconView = ImageView(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(dpToPx(42), dpToPx(42))
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        setBackgroundColor(Color.parseColor("#27272A"))
+                    }
+                    bindServerIcon(iconView, server)
+
+                    val textCol = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = dpToPx(12)
+                        }
+                    }
+                    textCol.addView(TextView(this).apply {
+                        text = server.name
+                        setTextColor(Color.WHITE)
+                        textSize = 15f
+                        maxLines = 1
+                        setTypeface(typeface, Typeface.BOLD)
+                    })
+                    textCol.addView(TextView(this).apply {
+                        text = server.username.ifBlank { "Emby" }
+                        setTextColor(Color.parseColor("#A1A1AA"))
+                        textSize = 12f
+                        maxLines = 1
+                    })
+                    textCol.addView(TextView(this).apply {
+                        text = server.lastUsedText
+                        setTextColor(Color.parseColor("#71717A"))
+                        textSize = 11f
+                        maxLines = 1
+                    })
+
+                    cell.addView(iconView)
+                    cell.addView(textCol)
+                    cell.setOnClickListener { openServerBrowser(server) }
+                    cell.setOnLongClickListener {
+                        showServerLongPressMenu(server)
+                        true
+                    }
+                }
+                row.addView(cell)
+                i++
             }
-
-            val nameTv = TextView(this).apply {
-                text = server.name
-                setTextColor(Color.WHITE)
-                textSize = 16f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-            }
-
-            val metaTv = TextView(this).apply {
-                val authTag = if (server.accessToken.isNotBlank()) "Token已就绪" else "未登录Token"
-                text = "${server.username.ifBlank { "Emby" }} · $authTag · ${server.lastUsedText}"
-                setTextColor(Color.parseColor("#A1A1AA"))
-                textSize = 12f
-            }
-
-            textCol.addView(nameTv)
-            textCol.addView(metaTv)
-            card.addView(iconView)
-            card.addView(textCol)
-
-            card.setOnClickListener {
-                openServerBrowser(server)
-            }
-
-            card.setOnLongClickListener {
-                showServerLongPressMenu(server)
-                true
-            }
-
-            serverCardContainer.addView(card)
+            serverCardContainer.addView(row)
         }
     }
 
@@ -885,22 +1402,19 @@ class MainActivity : AppCompatActivity() {
             it.serverUrl.isNotBlank() && it.accessToken.isNotBlank() && it.userId.isNotBlank()
         }
 
-        val header = TextView(this).apply {
+        aggregateContainer.addView(TextView(this).apply {
             text = "聚合视界 · 正在汇总 ${servers.size} 个已登录服务器片单..."
             setTextColor(Color.WHITE)
             textSize = 15f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTypeface(typeface, Typeface.BOLD)
             setPadding(0, 8, 0, 12)
-        }
-        aggregateContainer.addView(header)
+        })
 
         if (servers.isEmpty()) {
-            aggregateContainer.addView(
-                TextView(this).apply {
-                    text = "暂无已登录服务器，先在“服务器”页添加并登录 Emby 账号"
-                    setTextColor(Color.parseColor("#A1A1AA"))
-                }
-            )
+            aggregateContainer.addView(TextView(this).apply {
+                text = "暂无已登录服务器，先在“服务器”页添加并登录 Emby 账号"
+                setTextColor(Color.parseColor("#A1A1AA"))
+            })
             return
         }
 
@@ -919,7 +1433,7 @@ class MainActivity : AppCompatActivity() {
                     text = "聚合视界 · 共 ${aggregated.size} 部可播放影片/剧集"
                     setTextColor(Color.WHITE)
                     textSize = 15f
-                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setTypeface(typeface, Typeface.BOLD)
                     setPadding(0, 8, 0, 12)
                 })
 
@@ -972,7 +1486,7 @@ class MainActivity : AppCompatActivity() {
                         text = titleText
                         setTextColor(Color.WHITE)
                         textSize = 14f
-                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setTypeface(typeface, Typeface.BOLD)
                     })
                     col.addView(TextView(this).apply {
                         text = "来源: ${srv.name} · ${media.type}"
