@@ -159,13 +159,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun getMpvPositionMs(): Long {
         if (!mpvInitialized) return 0L
-        val raw = mpv?.prop?.get("time-pos")
-        val sec = when (raw) {
-            is Double -> raw
-            is Number -> raw.toDouble()
-            is String -> raw.toDoubleOrNull() ?: 0.0
-            else -> 0.0
-        }
+        val sec = runCatching {
+            val raw: Any? = mpv?.prop?.get<Any>("time-pos")
+            when (raw) {
+                is Double -> raw
+                is Number -> raw.toDouble()
+                is String -> raw.toDoubleOrNull() ?: 0.0
+                else -> 0.0
+            }
+        }.getOrDefault(0.0)
         return (sec * 1000).toLong()
     }
 
