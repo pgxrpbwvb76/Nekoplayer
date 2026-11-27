@@ -5,7 +5,6 @@ import android.app.AlertDialog
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -478,9 +477,180 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showServerLongPressMenu(server: SavedServer) {
+        val options = arrayOf(
+            "删除",
+            "编辑",
+            "图标添加"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(server.name)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> confirmDeleteServer(server)
+                    1 -> showEditServerDialog(server)
+                    2 -> showAddIconDialog(server)
+                }
+            }
+            .show()
+    }
+
+    private fun showEditServerDialog(server: SavedServer) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 12)
+        }
+        val etName = EditText(this).apply {
+            hint = "服务器名称"
+            setText(server.name)
+        }
+        val etUrl = EditText(this).apply {
+            hint = "服务器地址"
+            setText(server.serverUrl)
+        }
+        val etUser = EditText(this).apply {
+            hint = "Emby 用户名（填写后重新认证）"
+            setText(server.username)
+        }
+        val etPass = EditText(this).apply {
+            hint = "Emby 密码（可留空）"
+        }
+
+        layout.addView(etName)
+        layout.addView(etUrl)
+        layout.addView(etUser)
+        layout.addView(etPass)
+
+        AlertDialog.Builder(this)
+            .setTitle("编辑服务器 · ${server.name}")
+            .setView(layout)
+            .setPositiveButton("保存") { _, _ ->
+                val newName = etName.text.toString().trim()
+                val rawUrl = etUrl.text.toString().trim()
+                val newUser = etUser.text.toString().trim()
+                val newPass = etPass.text.toString()
+
+                if (rawUrl.isEmpty()) {
+                    Toast.makeText(this, "服务器地址不能为空", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val normalizedBase = embyClient.normalizeBaseUrl(rawUrl)
+
+                if (newUser.isNotEmpty()) {
+                    Toast.makeText(this, "正在更新并验证账号...", Toast.LENGTH_SHORT).show()
+                    Thread {
+                        val auth = embyClient.authenticateByName(normalizedBase, newUser, newPass)
+                        val updated = server.copy(
+                            name = newName.ifBlank { auth.serverName }.ifBlank { normalizedBase },
+                            serverUrl = normalizedBase,
+                            username = newUser,
+                            accessToken = if (auth.success) auth.accessToken else server.accessToken,
+                            userId = if (auth.success) auth.userId else server.userId,
+                            lastUsedText = if (auth.success) "已编辑并登录" else "已编辑"
+                        )
+                        serverStore.upsertServer(updated)
+                        runOnUiThread {
+                            if (browsedServer?.id == updated.id) browsedServer = updated
+                            if (currentServer?.id == updated.id) currentServer = updated
+                            renderServerCards()
+                            renderAggregateView()
+                            Toast.makeText(
+                                this,
+                                if (auth.success) "保存并认证成功" else "已保存（认证提示: ${auth.message}）",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }.start()
+                } else {
+                    val updated = server.copy(
+                        name = newName.ifBlank { normalizedBase },
+                        serverUrl = normalizedBase,
+                        username = "",
+                        lastUsedText = "已编辑"
+                    )
+                    serverStore.upsertServer(updated)
+                    if (browsedServer?.id == updated.id) browsedServer = updated
+                    if (currentServer?.id == updated.id) currentServer = updated
+                    renderServerCards()
+                    renderAggregateView()
+                    Toast.makeText(this, "已保存修改", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showAddIconDialog(server: SavedServer) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 12)
+        }
+        val etIconUrl = EditText(this).apply {
+            hint = "输入图标图片 URL（留空则走图标库自动匹配）"
+            setText(server.customIconUrl)
+        }
+        val btnPickFromLib = Button(this).apply {
+            text = "从已导入图标库选择"
+            setOnClickListener {
+                val entries = iconLibrary.getIcons()
+                if (entries.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "图标库为空，请先在右上角或设置中导入图标库", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val labels = entries.map { "${it.name} (${it.url})" }.toTypedArray()
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("选择图标")
+                    .setItems(labels) { _, idx ->
+                        etIconUrl.setText(entries[idx].url)
+                    }
+                    .show()
+            }
+        }
+        layout.addView(etIconUrl)
+        layout.addView(btnPickFromLib)
+
+        AlertDialog.Builder(this)
+            .setTitle("图标添加 · ${server.name}")
+            .setView(layout)
+            .setPositiveButton("确定") { _, _ ->
+                val chosenUrl = etIconUrl.text.toString().trim()
+                val updated = server.copy(customIconUrl = chosenUrl)
+                serverStore.upsertServer(updated)
+                if (browsedServer?.id == updated.id) browsedServer = updated
+                if (currentServer?.id == updated.id) currentServer = updated
+                renderServerCards()
+                Toast.makeText(this, "已更新「${server.name}」图标设置", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun confirmDeleteServer(server: SavedServer) {
+        AlertDialog.Builder(this)
+            .setTitle("删除服务器")
+            .setMessage("确定要删除「${server.name}」吗？")
+            .setPositiveButton("删除") { _, _ ->
+                serverStore.deleteServer(server.id)
+                if (browsedServer?.id == server.id) {
+                    browsedServer = null
+                    browseStack.clear()
+                    tvPageTitle.text = "服务器"
+                    btnAddServer.visibility = if (currentTabIndex == 0 && !inPlayerMode) View.VISIBLE else View.GONE
+                }
+                if (currentServer?.id == server.id) {
+                    currentServer = null
+                }
+                renderServerCards()
+                renderAggregateView()
+                Toast.makeText(this, "已删除「${server.name}」", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun openServerBrowser(server: SavedServer) {
         if (server.accessToken.isBlank() || server.userId.isBlank()) {
-            Toast.makeText(this, "该服务器尚未登录拿到 Token，请先登录", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "该服务器尚未登录拿到 Token，请长按“编辑”登录后再浏览", Toast.LENGTH_SHORT).show()
             return
         }
         serverStore.setActiveServerId(server.id)
@@ -596,7 +766,8 @@ class MainActivity : AppCompatActivity() {
                         setTypeface(typeface, android.graphics.Typeface.BOLD)
                     })
                     infoCol.addView(TextView(this).apply {
-                        text = if (item.isPlayable) "点击播放 · ${item.type}" else "展开 · ${item.type}"
+                        val extra = if (item.yearText.isNotBlank()) " · ${item.yearText}" else ""
+                        text = if (item.isPlayable) "点击播放 · ${item.type}$extra" else "展开 · ${item.type}$extra"
                         setTextColor(Color.parseColor("#A1A1AA"))
                         textSize = 12f
                     })
@@ -632,7 +803,7 @@ class MainActivity : AppCompatActivity() {
     private fun buildStreamUrlForItem(server: SavedServer, itemId: String): String? {
         if (server.serverUrl.isBlank() || itemId.isBlank()) return null
         val base = embyClient.normalizeBaseUrl(server.serverUrl)
-        val tokenQuery = if (server.accessToken.isNotBlank()) "&api_key=${Uri.encode(server.accessToken)}" else ""
+        val tokenQuery = if (server.accessToken.isNotBlank()) "&api_key=${android.net.Uri.encode(server.accessToken)}" else ""
         return "$base/emby/Videos/$itemId/stream?Static=true$tokenQuery"
     }
 
@@ -697,6 +868,11 @@ class MainActivity : AppCompatActivity() {
 
             card.setOnClickListener {
                 openServerBrowser(server)
+            }
+
+            card.setOnLongClickListener {
+                showServerLongPressMenu(server)
+                true
             }
 
             serverCardContainer.addView(card)
