@@ -11,7 +11,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
-import `is`.xyz.mpv.MPVLib
+import `is`.xyz.mpv.MPV
 
 class MainActivity : AppCompatActivity() {
 
@@ -22,9 +22,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnSwitchEngine: Button
 
     private var exoPlayer: ExoPlayer? = null
+    private var mpv: MPV? = null
+    private var surfaceCallbackAdded = false
     private var useMpv = false
     private var mpvInitialized = false
     private var currentUrl = ""
+    private var pendingStartSec: Double? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,72 +90,98 @@ class MainActivity : AppCompatActivity() {
         exoPlayer = null
     }
 
+    private fun ensureMpv(): MPV? {
+        if (mpvInitialized && mpv != null) return mpv
+        return try {
+            val instance = MPV().apply {
+                create(applicationContext)
+                setOptionString("vo", "gpu")
+                setOptionString("gpu-context", "android")
+                setOptionString("hwdec", "mediacodec")
+                setOptionString("ao", "audiotrack")
+                init()
+            }
+            mpv = instance
+            mpvInitialized = true
+            instance
+        } catch (e: Exception) {
+            Toast.makeText(this, "mpv 初始化失败: ${e.message}", Toast.LENGTH_LONG).show()
+            null
+        }
+    }
+
     private fun startMpv(startSec: Double) {
         exoPlayerView.visibility = View.GONE
         mpvSurfaceView.visibility = View.VISIBLE
 
-        if (!mpvInitialized) {
-            try {
-                MPVLib.create(applicationContext)
-                MPVLib.setOptionString("vo", "gpu")
-                MPVLib.setOptionString("gpu-context", "android")
-                MPVLib.setOptionString("hwdec", "mediacodec")
-                MPVLib.setOptionString("ao", "audiotrack")
-                MPVLib.init()
-                mpvInitialized = true
-            } catch (e: Exception) {
-                Toast.makeText(this, "mpv 初始化失败: ${e.message}", Toast.LENGTH_LONG).show()
-                return
-            }
-        }
+        val instance = ensureMpv() ?: return
+        pendingStartSec = startSec
 
         val holder = mpvSurfaceView.holder
-        holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(h: SurfaceHolder) {
-                MPVLib.attachSurface(h.surface)
-                MPVLib.setOptionString("force-window", "yes")
-                loadMpvUrl(startSec)
-            }
+        if (!surfaceCallbackAdded) {
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) {
+                    val activeMpv = mpv ?: return
+                    activeMpv.attachSurface(h.surface)
+                    activeMpv.setOptionString("force-window", "yes")
+                    val targetSec = pendingStartSec ?: 0.0
+                    pendingStartSec = null
+                    loadMpvUrl(activeMpv, targetSec)
+                }
 
-            override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
-                MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
-            }
+                override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    mpv?.setPropertyString("android-surface-size", "${width}x${height}")
+                }
 
-            override fun surfaceDestroyed(h: SurfaceHolder) {
-                MPVLib.detachSurface()
-            }
-        })
+                override fun surfaceDestroyed(h: SurfaceHolder) {
+                    mpv?.detachSurface()
+                }
+            })
+            surfaceCallbackAdded = true
+        }
 
         if (holder.surface != null && holder.surface.isValid) {
-            MPVLib.attachSurface(holder.surface)
-            loadMpvUrl(startSec)
+            instance.attachSurface(holder.surface)
+            instance.setOptionString("force-window", "yes")
+            val targetSec = pendingStartSec ?: 0.0
+            pendingStartSec = null
+            loadMpvUrl(instance, targetSec)
         }
     }
 
-    private fun loadMpvUrl(startSec: Double) {
+    private fun loadMpvUrl(instance: MPV, startSec: Double) {
         if (currentUrl.isEmpty()) return
-        MPVLib.command(arrayOf("loadfile", currentUrl, "replace"))
+        instance.command("loadfile", currentUrl, "replace")
         if (startSec > 0.5) {
-            MPVLib.command(arrayOf("seek", startSec.toString(), "absolute"))
+            instance.command("seek", startSec.toString(), "absolute")
         }
     }
 
     private fun getMpvPositionMs(): Long {
         if (!mpvInitialized) return 0L
-        val sec = MPVLib.getPropertyDouble("time-pos") ?: 0.0
+        val raw = mpv?.prop?.get("time-pos")
+        val sec = when (raw) {
+            is Double -> raw
+            is Number -> raw.toDouble()
+            is String -> raw.toDoubleOrNull() ?: 0.0
+            else -> 0.0
+        }
         return (sec * 1000).toLong()
     }
 
     private fun stopMpvPlayback() {
         if (mpvInitialized) {
-            MPVLib.command(arrayOf("stop"))
+            mpv?.command("stop")
         }
     }
 
     override fun onDestroy() {
         releaseExo()
         if (mpvInitialized) {
-            MPVLib.destroy()
+            mpv?.detachSurface()
+            mpv?.destroy()
+            mpv = null
+            mpvInitialized = false
         }
         super.onDestroy()
     }
