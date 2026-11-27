@@ -42,5 +42,5 @@ dependencies {
     implementation("androidx.media3:media3-ui:$media3Version")
 
     // mpv 预编译库
-    implementation("com.github.abdallahmehiz:mpv-android-lib:0.1.7")
+    implementation("io.github.abdallahmehiz:mpv-android-lib:0.1.12")
 }
