@@ -726,14 +726,14 @@ class MainActivity : AppCompatActivity() {
             addView(Button(this@MainActivity).apply {
                 text = "收藏"
                 setBackgroundColor(Color.parseColor("#18181B"))
-                setTextColor(Color.E4E4E7.toInt())
+                setTextColor(Color.parseColor("#E4E4E7"))
                 textSize = 12f
                 setOnClickListener { pushRoute(BrowseRoute.Favorites) }
             })
             addView(Button(this@MainActivity).apply {
                 text = "搜索"
                 setBackgroundColor(Color.parseColor("#18181B"))
-                setTextColor(Color.E4E4E7.toInt())
+                setTextColor(Color.parseColor("#E4E4E7"))
                 textSize = 12f
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
