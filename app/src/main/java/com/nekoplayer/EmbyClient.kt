@@ -5,6 +5,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 data class EmbyAuthResult(
@@ -13,6 +14,17 @@ data class EmbyAuthResult(
     val userId: String = "",
     val serverName: String = "",
     val message: String = ""
+)
+
+data class EmbyMediaItem(
+    val id: String,
+    val name: String,
+    val type: String,
+    val seriesName: String = "",
+    val seasonNumber: Int? = null,
+    val episodeNumber: Int? = null,
+    val primaryImageTag: String = "",
+    val isPlayable: Boolean = false
 )
 
 class EmbyClient(
@@ -34,7 +46,7 @@ class EmbyClient(
     }
 
     private fun authHeader(token: String? = null): String {
-        val base = "MediaBrowser Client=\"NekoPlayer\", Device=\"Android\", DeviceId=\"nekoplayer_android\", Version=\"0.1.0\""
+        val base = "MediaBrowser Client=\"NekoPlayer\", Device=\"Android\", DeviceId=\"nekoplayer_android\", Version=\"0.2.0\""
         return if (!token.isNullOrBlank()) "$base, Token=\"$token\"" else base
     }
 
@@ -92,6 +104,137 @@ class EmbyClient(
             }
         }
         return EmbyAuthResult(success = false, message = lastError)
+    }
+
+    fun fetchViews(
+        rawServerUrl: String,
+        userId: String,
+        token: String
+    ): List<EmbyMediaItem> {
+        if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank()) return emptyList()
+        val base = normalizeBaseUrl(rawServerUrl)
+        val candidates = listOf(
+            "$base/emby/Users/$userId/Views",
+            "$base/Users/$userId/Views"
+        )
+        for (url in candidates) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("X-Emby-Token", token)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items") ?: return@use
+                    val list = mutableListOf<EmbyMediaItem>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("Id", "")
+                        val name = obj.optString("Name", "未命名媒体库")
+                        val type = obj.optString("CollectionType", obj.optString("Type", "Folder"))
+                        val tags = obj.optJSONObject("ImageTags")
+                        val primaryTag = tags?.optString("Primary", "").orEmpty()
+                        if (id.isNotBlank()) {
+                            list.add(
+                                EmbyMediaItem(
+                                    id = id,
+                                    name = name,
+                                    type = type,
+                                    primaryImageTag = primaryTag,
+                                    isPlayable = false
+                                )
+                            )
+                        }
+                    }
+                    return list
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    fun fetchItems(
+        rawServerUrl: String,
+        userId: String,
+        token: String,
+        parentId: String? = null,
+        limit: Int = 50
+    ): List<EmbyMediaItem> {
+        if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank()) return emptyList()
+        val base = normalizeBaseUrl(rawServerUrl)
+        val encodedParent = if (!parentId.isNullOrBlank()) {
+            "&ParentId=${URLEncoder.encode(parentId, "UTF-8")}"
+        } else {
+            "&Recursive=true&IncludeItemTypes=Movie,Series"
+        }
+        val query = "Limit=$limit$encodedParent&Fields=PrimaryImageAspectRatio&SortBy=SortName&SortOrder=Ascending"
+        val candidates = listOf(
+            "$base/emby/Users/$userId/Items?$query",
+            "$base/Users/$userId/Items?$query"
+        )
+        for (url in candidates) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(url)
+                    .addHeader("X-Emby-Token", token)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items") ?: return@use
+                    val list = mutableListOf<EmbyMediaItem>()
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val id = obj.optString("Id", "")
+                        val name = obj.optString("Name", "未命名条目")
+                        val type = obj.optString("Type", "")
+                        val seriesName = obj.optString("SeriesName", "")
+                        val seasonNum = if (obj.has("ParentIndexNumber") && !obj.isNull("ParentIndexNumber")) {
+                            obj.optInt("ParentIndexNumber")
+                        } else null
+                        val episodeNum = if (obj.has("IndexNumber") && !obj.isNull("IndexNumber")) {
+                            obj.optInt("IndexNumber")
+                        } else null
+                        val tags = obj.optJSONObject("ImageTags")
+                        val primaryTag = tags?.optString("Primary", "").orEmpty()
+                        val playable = type.equals("Movie", ignoreCase = true) ||
+                            type.equals("Episode", ignoreCase = true) ||
+                            type.equals("Video", ignoreCase = true)
+                        if (id.isNotBlank()) {
+                            list.add(
+                                EmbyMediaItem(
+                                    id = id,
+                                    name = name,
+                                    type = type,
+                                    seriesName = seriesName,
+                                    seasonNumber = seasonNum,
+                                    episodeNumber = episodeNum,
+                                    primaryImageTag = primaryTag,
+                                    isPlayable = playable
+                                )
+                            )
+                        }
+                    }
+                    return list
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    fun buildPrimaryImageUrl(
+        rawServerUrl: String,
+        itemId: String,
+        token: String = "",
+        imageTag: String = "",
+        maxWidth: Int = 400
+    ): String {
+        val base = normalizeBaseUrl(rawServerUrl)
+        val params = mutableListOf("maxWidth=$maxWidth", "quality=85")
+        if (imageTag.isNotBlank()) params.add("tag=${URLEncoder.encode(imageTag, "UTF-8")}")
+        if (token.isNotBlank()) params.add("api_key=${URLEncoder.encode(token, "UTF-8")}")
+        return "$base/emby/Items/$itemId/Images/Primary?${params.joinToString("&")}"
     }
 
     fun fetchResumePositionMs(
