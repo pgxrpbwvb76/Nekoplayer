@@ -85,6 +85,20 @@ class ServerStore(context: Context) {
         setActiveServerId(server.id)
     }
 
+    fun deleteServer(serverId: String) {
+        val remaining = getServers().filterNot { it.id == serverId }
+        saveServers(remaining)
+        val activeId = prefs.getString(KEY_ACTIVE_ID, null)
+        if (activeId == serverId) {
+            val nextId = remaining.firstOrNull()?.id
+            if (nextId != null) {
+                prefs.edit().putString(KEY_ACTIVE_ID, nextId).apply()
+            } else {
+                prefs.edit().remove(KEY_ACTIVE_ID).apply()
+            }
+        }
+    }
+
     fun getActiveServer(): SavedServer? {
         val activeId = prefs.getString(KEY_ACTIVE_ID, null)
         val list = getServers()

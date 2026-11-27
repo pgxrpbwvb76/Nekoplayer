@@ -4,6 +4,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -23,6 +24,9 @@ data class EmbyMediaItem(
     val seriesName: String = "",
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
+    val yearText: String = "",
+    val unplayedCount: Int = 0,
+    val resumePositionMs: Long = 0L,
     val primaryImageTag: String = "",
     val isPlayable: Boolean = false
 )
@@ -159,16 +163,34 @@ class EmbyClient(
         userId: String,
         token: String,
         parentId: String? = null,
+        includeItemTypes: String? = null,
+        searchTerm: String? = null,
         limit: Int = 50
     ): List<EmbyMediaItem> {
         if (rawServerUrl.isBlank() || userId.isBlank() || token.isBlank()) return emptyList()
         val base = normalizeBaseUrl(rawServerUrl)
-        val encodedParent = if (!parentId.isNullOrBlank()) {
-            "&ParentId=${URLEncoder.encode(parentId, "UTF-8")}"
-        } else {
-            "&Recursive=true&IncludeItemTypes=Movie,Series"
+        val parts = mutableListOf(
+            "Limit=$limit",
+            "Fields=PrimaryImageAspectRatio,ProductionYear,EndDate",
+            "SortBy=SortName",
+            "SortOrder=Ascending"
+        )
+        if (!parentId.isNullOrBlank()) {
+            parts.add("ParentId=${URLEncoder.encode(parentId, "UTF-8")}")
+        } else if (includeItemTypes.isNullOrBlank() && searchTerm.isNullOrBlank()) {
+            parts.add("Recursive=true")
+            parts.add("IncludeItemTypes=Movie,Series")
         }
-        val query = "Limit=$limit$encodedParent&Fields=PrimaryImageAspectRatio&SortBy=SortName&SortOrder=Ascending"
+        if (!includeItemTypes.isNullOrBlank()) {
+            parts.add("Recursive=true")
+            parts.add("IncludeItemTypes=${URLEncoder.encode(includeItemTypes, "UTF-8")}")
+        }
+        if (!searchTerm.isNullOrBlank()) {
+            parts.add("Recursive=true")
+            parts.add("SearchTerm=${URLEncoder.encode(searchTerm.trim(), "UTF-8")}")
+        }
+
+        val query = parts.joinToString("&")
         val candidates = listOf(
             "$base/emby/Users/$userId/Items?$query",
             "$base/Users/$userId/Items?$query"
@@ -183,44 +205,71 @@ class EmbyClient(
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use
                     val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("Items") ?: return@use
-                    val list = mutableListOf<EmbyMediaItem>()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val id = obj.optString("Id", "")
-                        val name = obj.optString("Name", "未命名条目")
-                        val type = obj.optString("Type", "")
-                        val seriesName = obj.optString("SeriesName", "")
-                        val seasonNum = if (obj.has("ParentIndexNumber") && !obj.isNull("ParentIndexNumber")) {
-                            obj.optInt("ParentIndexNumber")
-                        } else null
-                        val episodeNum = if (obj.has("IndexNumber") && !obj.isNull("IndexNumber")) {
-                            obj.optInt("IndexNumber")
-                        } else null
-                        val tags = obj.optJSONObject("ImageTags")
-                        val primaryTag = tags?.optString("Primary", "").orEmpty()
-                        val playable = type.equals("Movie", ignoreCase = true) ||
-                            type.equals("Episode", ignoreCase = true) ||
-                            type.equals("Video", ignoreCase = true)
-                        if (id.isNotBlank()) {
-                            list.add(
-                                EmbyMediaItem(
-                                    id = id,
-                                    name = name,
-                                    type = type,
-                                    seriesName = seriesName,
-                                    seasonNumber = seasonNum,
-                                    episodeNumber = episodeNum,
-                                    primaryImageTag = primaryTag,
-                                    isPlayable = playable
-                                )
-                            )
-                        }
-                    }
-                    return list
+                    return arrToMediaItems(arr)
                 }
             }
         }
         return emptyList()
+    }
+
+    private fun arrToMediaItems(arr: JSONArray): List<EmbyMediaItem> {
+        val list = mutableListOf<EmbyMediaItem>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val id = obj.optString("Id", "")
+            if (id.isBlank()) continue
+            val name = obj.optString("Name", "未命名条目")
+            val type = obj.optString("Type", "")
+            val seriesName = obj.optString("SeriesName", "")
+            val seasonNum = if (obj.has("ParentIndexNumber") && !obj.isNull("ParentIndexNumber")) {
+                obj.optInt("ParentIndexNumber")
+            } else null
+            val episodeNum = if (obj.has("IndexNumber") && !obj.isNull("IndexNumber")) {
+                obj.optInt("IndexNumber")
+            } else null
+
+            val startYear = if (obj.has("ProductionYear") && !obj.isNull("ProductionYear")) {
+                obj.optInt("ProductionYear").takeIf { it > 0 }
+            } else null
+            val endYear = obj.optString("EndDate", "").take(4).toIntOrNull()
+            val statusStr = obj.optString("Status", "")
+            val yearText = when {
+                startYear != null && type.equals("Series", true) && statusStr.equals("Continuing", true) ->
+                    "$startYear-现在"
+                startYear != null && endYear != null && endYear != startYear ->
+                    "$startYear-$endYear"
+                startYear != null -> "$startYear"
+                else -> ""
+            }
+
+            val userData = obj.optJSONObject("UserData")
+            val unplayed = userData?.optInt("UnplayedItemCount", 0) ?: 0
+            val resumeTicks = userData?.optLong("PlaybackPositionTicks", 0L) ?: 0L
+            val resumeMs = if (resumeTicks > 0L) resumeTicks / 10_000L else 0L
+
+            val tags = obj.optJSONObject("ImageTags")
+            val primaryTag = tags?.optString("Primary", "").orEmpty()
+            val playable = type.equals("Movie", ignoreCase = true) ||
+                type.equals("Episode", ignoreCase = true) ||
+                type.equals("Video", ignoreCase = true)
+
+            list.add(
+                EmbyMediaItem(
+                    id = id,
+                    name = name,
+                    type = type,
+                    seriesName = seriesName,
+                    seasonNumber = seasonNum,
+                    episodeNumber = episodeNum,
+                    yearText = yearText,
+                    unplayedCount = unplayed,
+                    resumePositionMs = resumeMs,
+                    primaryImageTag = primaryTag,
+                    isPlayable = playable
+                )
+            )
+        }
+        return list
     }
 
     fun buildPrimaryImageUrl(
